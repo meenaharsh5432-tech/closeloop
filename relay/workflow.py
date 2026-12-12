@@ -1,12 +1,13 @@
 """Case ownership, artifact revisions, authorization and recovery."""
 
 import re
+import subprocess
 import time
 import uuid
 
 from .reasoning import FIELDS, PRODUCT, analyze, duplicate, model_request
 from .store import ConflictError, timestamp
-from .tools import POLICY, investigate
+from .tools import POLICY, draft_review, inspect_call_policy, investigate
 
 
 SCENARIOS = {
@@ -79,7 +80,7 @@ class Workflow:
         content = self.text(content)
         case = {"id": "RL-" + uuid.uuid4().hex[:8].upper(), "version": 0, "title": content.splitlines()[0][:140],
                 "created": timestamp(), "owner": actor["id"], "scenario": scenario, "status": "Needs details",
-                "facts": {}, "conflicts": [], "messages": [], "questions": [], "classification": None,
+                "facts": {}, "conflicts": [], "messages": [], "questions": [], "asked": {}, "classification": None,
                 "decisions": [], "references": [], "prds": [], "tickets": [], "investigations": [],
                 "review": None, "approval": None, "duplicate": None, "escalation": None, "validation": [],
                 "followups": [], "feedback": [], "telemetry": []}
@@ -148,13 +149,17 @@ class Workflow:
         selected.extend(field for field in fields if field in open_fields and field not in selected)
         selected = selected[:2]
         questions = []
+        asked = case.setdefault("asked", {})
+        newly_asked = []
         for field in selected:
-            existing = next((q["text"] for q in case["questions"] if q["field"] == field), None)
+            existing = asked.get(field)
             text = existing or suggestions.get(field) or QUESTIONS[field]
             if field == "expected" and case["facts"].get("metric", {}).get("value") == "Daily collection total":
                 text = existing or "Which total does Finance expect for that date, and which ledger or export confirms it?"
             questions.append({"field": field, "text": text})
-        newly_asked = [q["text"] for q in questions if q["field"] not in {old["field"] for old in case["questions"]}]
+            if not existing:
+                asked[field] = text
+                newly_asked.append(text)
         case["questions"] = questions
         if newly_asked:
             self.bot(case, "\n".join(newly_asked))
@@ -182,18 +187,20 @@ class Workflow:
                 return
         if proposal["tool"] == "policy" and not case["classification"]:
             self.classification(case, "Bug", "The reported failure initially suggests a regression. Policy evidence is pending.", events)
-        frozen = case["status"] in {"Closed", "Linked duplicate", "Awaiting validation", "In delivery"}
+        frozen = case["status"] in {"Closed", "Linked duplicate", "Awaiting validation", "In delivery", "Fix ready for review", "Escalated", "Reopened"}
         if not frozen:
             self.classification(case, proposal["kind"], proposal["reason"], events)
-        if any(not conflict["resolution"] for conflict in case["conflicts"]) and case["status"] != "Linked duplicate":
+        if any(not conflict["resolution"] for conflict in case["conflicts"]) and case["status"] not in {"Closed", "Linked duplicate"}:
             case["status"] = "Needs decision"
             case["questions"] = []
             case["approval"] = None
             self.bot(case, "I found conflicting requirements. The agreed values are still recorded. A product lead needs to choose a value and document the rationale.")
             return
-        if frozen:
+        current_kind = case["classification"]["kind"]
+        if frozen and not (current_kind in PRODUCT and case["status"] in {"In delivery", "Awaiting validation"}
+                           and case["prds"][-1]["agreed"] != {field: item["value"] for field, item in case["facts"].items()}):
             return
-        kind = case["classification"]["kind"]
+        kind = current_kind
         if proposal["tool"] == "policy":
             self.policy(case, events)
         elif kind in PRODUCT:
@@ -206,15 +213,15 @@ class Workflow:
             self.questions(case, ["problem", "actual", "expected"], proposal["questions"])
 
     def policy(self, case, events):
-        evidence = {"policy": POLICY, "probe": [{"time": "18:59", "allowed": 18 * 60 + 59 < 19 * 60},
-                                                  {"time": "19:00", "allowed": 19 * 60 < 19 * 60}]}
+        evidence = inspect_call_policy()
         case["references"] = list({item["id"]: item for item in [*case["references"], POLICY]}.values())
         if case.get("policy") != evidence:
             case["policy"] = evidence
             events.append(("relay", "tool.policy_verified", evidence))
         case["questions"] = []
         case["status"] = "Awaiting validation"
-        self.bot(case, "OPS-12 v2.1 sets a 19:00 local cutoff. The sandbox allows calls at 18:59 and blocks them at 19:00. The policy owner can review a requested exception. Please confirm whether this explains the behavior you observed.")
+        before, at = (row["time"] for row in evidence["probe"])
+        self.bot(case, f"{POLICY['id']} v{POLICY['version']} sets a {at} local cutoff. The sandbox allows calls at {before} and blocks them at {at}. The policy owner can review a requested exception. Please confirm whether this explains the behavior you observed.")
 
     def bug(self, case, tool, questions, events):
         fields = ["period", "expected"] if tool == "collections" else ["metric", "actual", "expected", "scope"]
@@ -246,10 +253,15 @@ class Workflow:
                                                          "error": attempt.get("error")}))
         last = result["attempts"][-1]
         if last["checks"] and all(check["passed"] for check in last["checks"]):
+            try:
+                refs = draft_review(self.store.path.parent / "reviews", case["id"], last)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self.escalate(case, f"The candidate passed tests, but the local Git review could not be created ({type(error).__name__}). The tested diff and digest are in Evidence.", events)
+                return
             case["review"] = {"status": "Draft", "sha256": last["sha256"], "diff": last["diff"],
-                              "title": "Use settlement date for daily collection totals", "checks": last["checks"]}
+                              "title": "Use settlement date for daily collection totals", "checks": last["checks"], **refs}
             case["status"] = "Fix ready for review"
-            events.append(("relay", "review.drafted", {"sha256": last["sha256"]}))
+            events.append(("relay", "review.drafted", {"sha256": last["sha256"], **refs}))
             self.bot(case, "The sandbox reproduced the discrepancy. The query used the creation date. I tested a settlement-date patch and opened a local change review with the diff and passing checks.")
         else:
             baseline = result["evidence"][1]["data"]["response"]["amount"]

@@ -57,7 +57,7 @@ def duplicate(title, previous):
 
 def extract(content):
     claims = {}
-    for label, value in re.findall(r"(?:^|[;\n]|\.\s+)([a-z][a-z ]{1,27})\s*(?:=|:)\s*([^;\n]+)", content, re.I):
+    for label, value in re.findall(r"(?:^|[;\n]|\.\s+)\s*([a-z][a-z ]{1,27})\s*(?:=|:)\s*([^;\n]+)", content, re.I):
         key = ALIASES.get(label.lower().strip(), label.lower().strip())
         if key in FIELDS:
             claims[key] = value.strip().rstrip(".")[:350]
@@ -68,6 +68,8 @@ def extract(content):
         "outcome": r"\b(?:reduce|cut|increase|improve) [^.!?;]*?\b\d+(?:\.\d+)?\s*(?:%|seconds?|minutes?|hours?)\b[^.!?;]*",
         "baseline": r"\b(?:currently|today|baseline is|median is|averages?) [^.!?;]*\d+[^.!?;]*",
         "period": r"\b(?:20\d\d-\d\d-\d\d|(?:after|before|at)\s+(?:7\s*p\.?m\.?|19:00))\b",
+        "expected": r"\b(?:(?:finance(?:'s)?(?: net)? (?:ledger|export)|the ledger) (?:shows|says|reports)|(?:should (?:show|be)|expect(?:ed)?))\s+(?:[A-Z]{3}\s+)?\d[\d,]*(?:\.\d+)?\b",
+        "actual": r"\b(?:(?:the dashboard|the report|it) (?:shows|returns))\s+(?:[A-Z]{3}\s+)?\d[\d,]*(?:\.\d+)?\b",
         "visibility": r"\b(?:all agents|all employees|managers only|only managers|team leads only|only team leads)\b",
         "delivery": r"\b(?:automatic(?:ally)? email(?:ed)?|manual download|on-demand download|in-app only)\b",
         "constraint": r"\b(?:agents must review|no auto-send|no automatic sending|keep all data internal)[^.!?;]*",

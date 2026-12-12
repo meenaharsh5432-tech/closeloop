@@ -24,7 +24,7 @@ ACCOUNTS = [
     ("dev", "Dev Patel", "engineer"), ("sam", "Sam Torres", "lead"),
 ]
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-          "/styles.css": ("styles.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml")}
+          "/styles.css": ("styles.css", "text/css")}
 LOG = logging.getLogger("relay")
 
 
