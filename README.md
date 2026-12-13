@@ -57,6 +57,47 @@ Open **Demo scenarios**. Reply with the text shown.
 
 Sentences without labels work too. Exact labels make offline mode more reliable.
 
+## Architecture
+
+One Python process: a plain web client, a JSON HTTP API and SQLite, with no third-party packages.
+
+```mermaid
+flowchart TD
+  U[Browser: requester, stakeholder, engineer, lead] --> H[HTTP API: session, role checks]
+  H --> W[Workflow: state machine, approvals, audit]
+  W --> P[Intake planner]
+  P --> M{Model configured?}
+  M -- yes --> L[Free provider: Ollama, Gemini or Groq]
+  M -- no / fails --> R[Rules planner]
+  P --> K[Knowledge, reviewed lessons, resolved requests]
+  W --> G[Policy check]
+  W --> A[Investigation agent]
+  A --> T[Tools: logs, data, source, test a fix]
+  T --> V[AST patch validator]
+  V --> S[Isolated test process]
+  S --> PR[Local Git branch for human review]
+  W --> DB[(SQLite: cases, events, sessions)]
+  F[Follow-up loop] --> W
+```
+
+**The model proposes. Code decides.** A model may suggest a label, word questions, pick tools and write a candidate
+fix. State changes, approvals, access and whether a fix passed are all enforced in Python.
+
+| Code | Responsibility |
+| --- | --- |
+| [app.py](app.py) | HTTP server, sessions, role checks, reminder thread |
+| [workflow.py](closeloop/workflow.py) | Case ownership, artifact revisions, authorization and recovery |
+| [reasoning.py](closeloop/reasoning.py) | Intake, assumption checks, context retrieval, optional model planner |
+| [llm.py](closeloop/llm.py) | Optional model access |
+| [agent.py](closeloop/agent.py) | Bug investigation as a bounded tool loop |
+| [tools.py](closeloop/tools.py) | Knowledge, policy, sandbox access, patch validation, local Git reviews |
+| [sandbox.py](closeloop/sandbox.py) | Test harness for the sample services |
+| [store.py](closeloop/store.py) | SQLite persistence for requests, audit entries and sessions |
+| [metrics.py](closeloop/metrics.py) | Operational and AI-quality measures |
+| [web/](web/) | Browser client |
+
+Request lifecycle, sandbox safety and known limitations are in [docs/architecture.md](docs/architecture.md).
+
 ## Test and evaluate
 
 ```sh
