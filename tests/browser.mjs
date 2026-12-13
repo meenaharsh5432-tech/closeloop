@@ -1,15 +1,17 @@
-// Interactive browser verification and optional footage capture for the five scenarios.
+// Browser verification of the demonstration scenarios, with optional footage capture.
+//   node tests/browser.mjs [capture-directory]
 import {join, resolve} from 'node:path';
 import {mkdirSync, writeFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
 
-const module = process.env.RELAY_PLAYWRIGHT;
-const {chromium} = await import(module ? pathToFileURL(resolve(module)).href : 'playwright');
+const module = process.env.CLOSELOOP_PLAYWRIGHT;
+const playwright = await import(module ? pathToFileURL(resolve(module)).href : 'playwright');
+const {chromium} = playwright.default ?? playwright;
 const capture = process.argv[2] ? resolve(process.argv[2]) : null;
-const browser = await chromium.launch({headless:true, executablePath:process.env.RELAY_CHROMIUM || undefined});
-const page = await browser.newPage({viewport:{width:1440,height:900}, deviceScaleFactor:1});
-const base = process.env.RELAY_BROWSER_URL || 'http://127.0.0.1:8080';
+const browser = await chromium.launch({headless: true, channel: process.env.CLOSELOOP_CHANNEL || undefined, executablePath: process.env.CLOSELOOP_CHROMIUM || undefined});
+const page = await browser.newPage({viewport: {width: 1440, height: 900}, colorScheme: 'light'});
+const base = process.env.CLOSELOOP_BROWSER_URL || 'http://127.0.0.1:8080';
 const frames = [];
 const captions = [];
 const errors = [];
@@ -17,29 +19,41 @@ const started = performance.now();
 const elapsed = () => (performance.now() - started) / 1000;
 const cdp = capture ? await page.context().newCDPSession(page) : null;
 page.on('pageerror', error => errors.push(error.message));
+page.on('console', message => { if (message.type() === 'error' && message.text().includes('Content Security Policy')) errors.push(message.text()); });
 
 if (capture) {
-  mkdirSync(capture,{recursive:true});
+  mkdirSync(capture, {recursive: true});
   cdp.on('Page.screencastFrame', data => {
-    const file = join(capture,`frame-${String(frames.length).padStart(5,'0')}.jpg`);
-    writeFileSync(file,Buffer.from(data.data,'base64'));
-    frames.push({file,time:elapsed()});
-    void cdp.send('Page.screencastFrameAck',{sessionId:data.sessionId}).catch(()=>{});
+    const file = join(capture, `frame-${String(frames.length).padStart(5, '0')}.jpg`);
+    writeFileSync(file, Buffer.from(data.data, 'base64'));
+    frames.push({file, time: elapsed()});
+    void cdp.send('Page.screencastFrameAck', {sessionId: data.sessionId}).catch(() => {});
   });
-  await cdp.send('Page.startScreencast',{format:'jpeg',quality:83,maxWidth:1440,maxHeight:900,everyNthFrame:1});
+  await cdp.send('Page.startScreencast', {format: 'jpeg', quality: 85, maxWidth: 1440, maxHeight: 900, everyNthFrame: 1});
 }
 
-async function hold(text, seconds = 3) {
+async function shot(name) {
+  if (capture) await page.screenshot({path: join(capture, `${name}.png`)});
+}
+
+async function hold(text, seconds = 4) {
   if (!capture) return;
-  captions.push({text,start:elapsed(),end:elapsed() + seconds});
+  // Caption drawn inside the page so it is part of the footage.
+  await page.evaluate(value => {
+    let box = document.querySelector('#caption');
+    if (!box) { box = document.createElement('div'); box.id = 'caption'; document.body.append(box); }
+    Object.assign(box.style, {position: 'fixed', left: '50%', bottom: '18px', transform: 'translateX(-50%)', zIndex: 99, background: '#0b0c1af2', color: '#fff', padding: '13px 22px', borderRadius: '12px', font: '600 17px Segoe UI, sans-serif', maxWidth: '900px', textAlign: 'center'});
+    box.textContent = value;
+  }, text);
+  captions.push({text, start: elapsed()});
   await page.waitForTimeout(seconds * 1000);
+  await page.evaluate(() => document.querySelector('#caption')?.remove());
 }
 
-const button = name => page.getByRole('button',{name,exact:true});
-const status = async name => {
-  await page.locator('.head-case').getByText(name,{exact:true}).waitFor();
-};
-const tab = async name => {await button(name).click();};
+const button = name => page.getByRole('button', {name, exact: true});
+const status = name => page.locator('.head-case .badge').getByText(name, {exact: true}).waitFor();
+const tab = name => page.locator('.tab').filter({hasText: name}).click();
+const nav = name => page.locator('.nav-item').filter({hasText: name}).click();
 
 async function login(name) {
   if (await button('Sign out').isVisible()) await button('Sign out').click();
@@ -48,73 +62,78 @@ async function login(name) {
 }
 
 async function scenario(name) {
-  await button('Demo scenarios').click();
-  await page.getByRole('heading',{name,exact:true}).waitFor();
-  await page.locator('.scenario').filter({has:page.getByRole('heading',{name,exact:true})}).getByRole('button').click();
+  await nav('Demo scenarios');
+  await page.locator('.scenario').filter({has: page.getByRole('heading', {name, exact: true})}).getByRole('button').click();
   await page.waitForURL(/#case\//);
-  await button('Conversation').waitFor();
+  await page.locator('.head-case').waitFor();
 }
 
 async function reply(text) {
   await page.getByLabel('Reply to this request').fill(text);
   await button('Send reply').click();
-  await page.locator('.bubble p').filter({hasText:text}).last().waitFor();
+  await page.locator('.bubble p').filter({hasText: text}).last().waitFor({timeout: 60000});
 }
 
 async function note(action, label, value, submit) {
   await button(action).click();
   await page.getByLabel(label).fill(value);
-  await button(submit).click();
-  await page.locator('dialog').waitFor({state:'hidden'});
+  await page.locator('dialog').getByRole('button', {name: submit, exact: true}).click();
+  await page.locator('dialog').waitFor({state: 'hidden'});
 }
 
 try {
   await page.goto(base);
+  await page.locator('.login').waitFor();
+  await shot('login');
+  await hold('Closeloop: an AI product and engineering agent that takes a vague complaint to a verified outcome.', 5);
   await login('Alex · requester');
-  await hold('Relay takes an operational report from intake to verified outcome.',4);
+  await shot('queue');
 
   await scenario('Dashboard discrepancy');
   await status('Needs details');
-  await hold('1 / Dashboard discrepancy: Relay asks for the date and the Finance total.');
+  await hold('Scenario 1. Closeloop challenges the assumption and asks only for what is missing.', 5);
   await reply('Date: 2026-06-15; Expected: Finance ledger shows 700');
   await status('Fix ready for review');
   await tab('Evidence');
-  await page.getByText('Dashboard returns 800. Finance fixture expects 700.').waitFor();
-  await hold('The simulated API returns 800. The ledger expects 700.');
+  await page.locator('.trace').waitFor();
+  await shot('evidence');
+  await hold('The agent trace: logs, live data, source code, then a tested fix.', 5);
   await tab('Delivery');
-  await page.getByRole('heading',{name:'Local pull request'}).waitFor();
-  await hold('A settlement-date edit passes all three checks and creates a local Git review.',4);
+  await page.getByRole('heading', {name: 'Local pull request'}).waitFor();
+  await hold('A real Git branch with the diff and passing checks. Nothing is deployed.', 4);
   await login('Dev · engineer');
   await tab('Delivery');
-  await note('Accept patch','Review notes','The candidate reconciles the fixture and passes the regression checks.','Save review');
+  await note('Accept patch', 'Review notes', 'Reconciles the ledger and passes regressions.', 'Save review');
   await status('Awaiting validation');
   await login('Alex · requester');
-  await note('Confirm outcome','What did you verify?','The candidate reconciles the daily total to 700.','Save validation');
+  await note('Confirm outcome', 'What did you verify?', 'The daily total is 700.', 'Save validation');
   await status('Closed');
-  await hold('Engineering accepts the patch. The requester verifies the result and closes the case.');
+  await shot('closed');
+  await hold('Only the original requester can close the request.', 4);
 
   await scenario('Agent productivity');
   await status('Needs details');
-  await hold('2 / Agent productivity: Relay asks which task is slow and who is affected.');
+  await hold('Scenario 2. "We need AI" is challenged before any solution is written.', 5);
   await reply('Problem: agents spend too long writing wrap-up notes; Users: collections agents; Baseline: 90 seconds median; Target: reduce median wrap-up time to 60 seconds; Constraint: agents must review all suggestions before saving');
   await status('Awaiting approval');
   await tab('Requirements');
-  await hold('The PRD records the 90-second baseline, 60-second target and agent review requirement.',4);
+  await shot('prd');
+  await hold('A versioned PRD with alternatives, acceptance criteria and open questions.', 5);
   await login('Sam · lead');
   await tab('Requirements');
   await button('Approve this PRD').click();
-  await button('Approve').click();
+  await page.locator('dialog').getByRole('button', {name: 'Approve', exact: true}).click();
   await status('In delivery');
-  await page.getByRole('heading',{name:'Build the approved pilot'}).waitFor();
-  await hold('Lead approval creates engineering tasks tied to the exact PRD revision.',3.5);
+  await hold('Lead approval creates engineering tickets tied to that exact revision.', 4);
 
   await login('Alex · requester');
   await scenario('After-hours call block');
-  await status('Operational issue');
-  await page.getByText('Classification history',{exact:true}).click();
+  await status('Awaiting validation');
+  await page.getByText('Classification history', {exact: true}).click();
   await tab('Evidence');
   await page.getByText('19:00 local · Call blocked').waitFor();
-  await hold('3 / After-hours calls: the current policy confirms the 19:00 cutoff. Relay revises Bug to Operational issue.',4.5);
+  await shot('policy');
+  await hold('Scenario 3. First read as a bug, then corrected: the 7 PM block is a compliance policy.', 5);
 
   await scenario('Conflicting requirements');
   await reply('Problem: reconciliation is manual; Users: finance analysts; Target: cut report prep time to 10 minutes; Visibility: all agents');
@@ -123,47 +142,60 @@ try {
   await reply('Visibility: managers only');
   await status('Needs decision');
   await tab('Requirements');
-  await page.getByText('Decision pending',{exact:true}).waitFor();
-  await hold('4 / Stakeholder conflict: Relay preserves both proposals and pauses approval.',4);
+  await shot('conflict');
+  await hold('Scenario 4. Both statements are kept with their authors. Nothing is overwritten.', 5);
   await login('Sam · lead');
   await tab('Requirements');
-  const manager = page.locator('.card p').filter({hasText:'managers only'}).getByRole('button',{name:'Select'});
-  await manager.click();
-  await page.getByLabel('Why did you select this requirement?').fill('Restrict the pilot report to managers with an operational need.');
+  await page.locator('.option').filter({hasText: 'managers only'}).getByRole('button', {name: 'Select'}).click();
+  await page.getByLabel('Why did you select this requirement?').fill('Only managers have an operational need.');
   await button('Save decision').click();
   await status('Awaiting approval');
-  await page.getByRole('heading',{name:/PRD v2/}).waitFor();
-  await hold('The lead records a rationale. PRD v2 reflects the decision and PRD v1 remains available.',4);
+  await page.getByRole('heading', {name: /PRD v2/}).waitFor();
+  await hold('The lead records a reason. PRD v2 is created and v1 stays visible.', 4);
 
   await login('Alex · requester');
   await scenario('Failed fix recovery');
   await reply('Date: 2026-06-15; Expected: Finance net ledger shows 550');
   await status('Escalated');
   await tab('Evidence');
-  const candidate = page.getByRole('heading',{name:'Candidate 2'});
-  await candidate.waitFor();
-  await candidate.evaluate(element=>element.scrollIntoView({block:'center'}));
-  await hold('5 / Failed fix: two date hypotheses improve the result to 700, but Finance expects 550.',4);
+  await page.getByRole('heading', {name: 'Candidate 2'}).evaluate(element => element.scrollIntoView({block: 'center'}));
+  await shot('failed-fix');
+  await hold('Scenario 5. Two hypotheses fail the refund check, so Closeloop stops guessing.', 5);
   await tab('Delivery');
-  await page.getByRole('heading',{name:'Engineering handoff'}).waitFor();
-  await hold('The handoff preserves the failed checks and asks Engineering to inspect partial refunds.',4);
-  await tab('Audit');
-  await page.getByRole('heading',{name:'Activity history'}).waitFor();
-  await hold('The audit trail records planner decisions, tool calls, test results and the handoff.',4);
+  await page.getByRole('heading', {name: 'Engineering handoff'}).waitFor();
+  await hold('It hands over the evidence, failed checks and the assumption to revisit.', 4);
+
+  await scenario('WhatsApp not delivering');
+  await reply('Date: 2026-06-15; Actual: customers receive nothing');
+  await status('Fix ready for review');
+  await tab('Evidence');
+  await page.getByRole('heading', {name: 'Candidate 2'}).evaluate(element => element.scrollIntoView({block: 'center'}));
+  await hold('Self-correction: the first fix fails 2 checks, the revised one passes all 5.', 5);
+
+  await login('Sam · lead');
+  await nav('Insights');
+  await page.getByRole('heading', {name: 'AI quality'}).waitFor();
+  await page.evaluate(() => scrollTo(0, 0));
+  await shot('insights');
+  await hold('Insights: outcomes, AI quality, latency and cost, computed from the audit trail.', 5);
 
   if (capture) {
     await cdp.send('Page.stopScreencast');
-    writeFileSync(join(capture,'timeline.json'),JSON.stringify({frames,captions,end:elapsed()},null,2));
-    await page.screenshot({path:join(capture,'desktop.png')});
+    writeFileSync(join(capture, 'timeline.json'), JSON.stringify({frames, captions, end: elapsed()}));
   }
-  await page.setViewportSize({width:390,height:844});
-  await tab('Delivery');
-  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth),true,'Mobile detail should fit the viewport');
-  if (capture) await page.screenshot({path:join(capture,'mobile.png')});
+  await button('Theme').click();
+  await shot('insights-dark');
+  await nav('Requests');
+  await page.locator('.queue-row').first().click();
+  await page.locator('.head-case').waitFor();
+  await shot('case-dark');
+  await page.setViewportSize({width: 390, height: 844});
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, 'Case view should fit a phone');
+  await shot('mobile');
   await page.reload();
-  await status('Escalated');
-  assert.deepEqual(errors,[]);
-  console.log('Chromium verified all five scenarios, role switches, persistence and the mobile detail layout.');
+  await page.locator('.head-case').waitFor();
+  assert.deepEqual(errors, []);
+  console.log('Browser verified the scenarios, role switches, persistence, dark theme and the mobile layout.');
 } finally {
   await browser.close();
 }

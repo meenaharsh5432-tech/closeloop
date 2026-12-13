@@ -6,8 +6,8 @@ import time
 import unittest
 from pathlib import Path
 
-from relay.store import ConflictError, Store
-from relay.workflow import Forbidden, NotFound, Workflow
+from closeloop.store import ConflictError, Store
+from closeloop.workflow import Forbidden, NotFound, Workflow
 
 
 ALEX = {"id": "alex", "name": "Alex Rao", "role": "requester"}
@@ -27,7 +27,7 @@ class WorkflowEvaluation(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.path = Path(self.temp.name) / "relay.db"
+        self.path = Path(self.temp.name) / "closeloop.db"
         self.store = Store(self.path)
         self.workflow = Workflow(self.store, provider=offline_provider, reminder_seconds=60)
 
@@ -127,7 +127,7 @@ class WorkflowEvaluation(unittest.TestCase):
         self.assertIn("partial refunds", case["escalation"]["reason"])
 
     def test_unseen_complete_bug_uses_generic_handoff(self):
-        case = self.workflow.create(ALEX, "WhatsApp confirmations are not receiving delivery acknowledgments.\nMetric: Delivery receipts\nActual: Missing receipt after one hour\nExpected: Delivered receipt within five minutes\nScope: Staging")
+        case = self.workflow.create(ALEX, "Email confirmations are not receiving delivery acknowledgments.\nMetric: Delivery receipts\nActual: Missing receipt after one hour\nExpected: Delivered receipt within five minutes\nScope: Staging")
         self.assertEqual(case["status"], "Escalated")
         self.assertEqual(case["investigations"], [])
 
@@ -161,7 +161,7 @@ class WorkflowEvaluation(unittest.TestCase):
         self.assertEqual(case["telemetry"][0]["error"], "ValueError")
 
     def test_plausible_model_error_cannot_bypass_policy_or_invent_claims(self):
-        self.workflow.provider = lambda _: ({"kind": "Bug", "reason": "This looks like a regression.", "tool": "collections",
+        self.workflow.provider = lambda _: ({"kind": "Bug", "reason": "This looks like a regression.", "tool": "investigate",
                                              "claims": {"expected": "Calls permitted until 22:00"}, "questions": []}, {"total_tokens": 283})
         case = self.workflow.create(ALEX, "", "policy")
         self.assertEqual(case["classification"]["kind"], "Operational issue")

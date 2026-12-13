@@ -5,9 +5,11 @@ import subprocess
 import time
 import uuid
 
-from .reasoning import FIELDS, PRODUCT, analyze, duplicate, model_request
+from .agent import investigate
+from .reasoning import (FIELDS, KINDS, PRODUCT, analyze, challenge, duplicate, match_scenario, model_request,
+                        similarity)
 from .store import ConflictError, timestamp
-from .tools import POLICY, draft_review, inspect_call_policy, investigate
+from .tools import POLICY, draft_review, inspect_call_policy
 
 
 SCENARIOS = {
@@ -16,6 +18,8 @@ SCENARIOS = {
     "policy": ("The system is not allowing agents to call customers after 7 PM. Please fix this.", "Investigate an apparent regression against policy."),
     "conflict": ("We need an option to download reports.", "Capture conflicting stakeholder requirements."),
     "refund": ("The collection dashboard is showing incorrect net totals after partial refunds.", "Revise a hypothesis after tests fail, then escalate."),
+    "whatsapp": ("Customers are not receiving WhatsApp messages.", "Trace provider errors to a phone formatting bug."),
+    "dialer": ("The dialer is very slow.", "Measure a slow queue and remove the extra queries."),
 }
 
 QUESTIONS = {
@@ -28,6 +32,27 @@ QUESTIONS = {
     "expected": "What result should appear, and what source confirms it?",
     "actual": "What appears now? Include an example or a reproducible sequence if you have one.",
     "scope": "Which environment, users, or records are affected?",
+    "clarification": "What should change in the proposal?",
+    "impact": "What does this problem cost today, in time, money or missed customers?",
+    "constraint": "What must the solution never do?",
+}
+
+# A bug that a sample service can reproduce needs only these facts before investigation.
+NEEDS = {"collection": ["period", "expected"], "refund": ["period", "expected"],
+         "whatsapp": ["period", "actual"], "dialer": ["period", "actual"], None: ["metric", "actual", "expected", "scope"]}
+
+# Follow-up wording that depends on what is being investigated or defined.
+CONTEXT_QUESTIONS = {
+    ("collection", "expected"): "Which total does Finance expect for that date, and which ledger or export confirms it?",
+    ("refund", "expected"): "Which net total does Finance expect after refunds, and which ledger confirms it?",
+    ("whatsapp", "period"): "On which date did customers miss the WhatsApp messages?",
+    ("whatsapp", "actual"): "What happens to a missed message: an error, stuck on sent, or nothing at all?",
+    ("dialer", "period"): "On which date was the dialer slow?",
+    ("dialer", "actual"): "Which dialer action is slow, and roughly how many seconds does it take?",
+    ("Report export", "audience"): "Who needs this report outside the screen, and what do they do with it afterwards?",
+    ("Report export", "outcome"): "What would a good export save, for example minutes of preparation per report?",
+    ("productivity", "problem"): "Which specific agent task takes the most time today?",
+    ("productivity", "outcome"): "Which number should improve, and to what target?",
 }
 
 WAITING = {
@@ -78,12 +103,12 @@ class Workflow:
                 raise ValueError("Unknown demonstration scenario.")
             content = SCENARIOS[scenario][0]
         content = self.text(content)
-        case = {"id": "RL-" + uuid.uuid4().hex[:8].upper(), "version": 0, "title": content.splitlines()[0][:140],
+        case = {"id": "CL-" + uuid.uuid4().hex[:8].upper(), "version": 0, "title": content.splitlines()[0][:140],
                 "created": timestamp(), "owner": actor["id"], "scenario": scenario, "status": "Needs details",
                 "facts": {}, "conflicts": [], "messages": [], "questions": [], "asked": {}, "classification": None,
                 "decisions": [], "references": [], "prds": [], "tickets": [], "investigations": [],
                 "review": None, "approval": None, "duplicate": None, "escalation": None, "validation": [],
-                "followups": [], "feedback": [], "telemetry": []}
+                "followups": [], "feedback": [], "telemetry": [], "challenges": [], "corrected": None}
         events = [(actor["id"], "request.created", {"title": case["title"], "scenario": scenario})]
         self.process(case, actor, content, events)
         return self.commit(case, events)
@@ -101,7 +126,7 @@ class Workflow:
         return case["messages"][-1]["id"]
 
     def bot(self, case, content):
-        self.message(case, content, {"id": "relay", "name": "Relay", "role": "agent"})
+        self.message(case, content, {"id": "closeloop", "name": "Closeloop", "role": "agent"})
 
     def commit(self, case, events):
         current = case.get("followup")
@@ -115,7 +140,7 @@ class Workflow:
         return self.store.save(case, events)
 
     @staticmethod
-    def classification(case, kind, reason, events, actor="relay"):
+    def classification(case, kind, reason, events, actor="closeloop"):
         new = {"kind": kind, "reason": reason}
         previous = case["classification"]
         if previous != new:
@@ -124,15 +149,24 @@ class Workflow:
             case["decisions"].append(entry)
             events.append((actor, "classification.changed", entry))
 
-    def record_claims(self, case, claims, actor, message, events):
+    def record_claims(self, case, claims, actor, message, events, inferred=frozenset()):
         for field, value in claims.items():
             old = case["facts"].get(field)
             item = {"value": value, "actor": actor["id"], "message": message}
+            if field in inferred:
+                item["inferred"] = True
             if not old:
                 case["facts"][field] = item
                 events.append((actor["id"], "fact.recorded", {"field": field, **item}))
                 continue
             if canonical(old["value"]) == canonical(value):
+                continue
+            # A model's guess is not an agreement. What a person states replaces it, unless a PRD already relies on it.
+            if old.get("inferred") and field not in inferred and not any(field in prd["agreed"] for prd in case["prds"]):
+                case["facts"][field] = item
+                events.append((actor["id"], "fact.refined", {"field": field, "previous": old["value"], **item}))
+                continue
+            if field in inferred:
                 continue
             pending = next((c for c in case["conflicts"] if c["field"] == field and not c.get("resolution")), None)
             if pending is None:
@@ -143,19 +177,15 @@ class Workflow:
                 events.append((actor["id"], "conflict.recorded", {"field": field, "options": pending["options"]}))
 
     def questions(self, case, fields, proposed):
-        open_fields = set(fields) - case["facts"].keys()
+        open_fields = [field for field in fields if field not in case["facts"]]
         suggestions = {q["field"]: q["text"] for q in proposed if q["field"] in open_fields}
-        selected = list(suggestions)
-        selected.extend(field for field in fields if field in open_fields and field not in selected)
-        selected = selected[:2]
-        questions = []
+        selected = list(suggestions) + [field for field in open_fields if field not in suggestions]
+        topic = self.topic(case)
         asked = case.setdefault("asked", {})
-        newly_asked = []
-        for field in selected:
+        questions, newly_asked = [], []
+        for field in selected[:2]:
             existing = asked.get(field)
-            text = existing or suggestions.get(field) or QUESTIONS[field]
-            if field == "expected" and case["facts"].get("metric", {}).get("value") == "Daily collection total":
-                text = existing or "Which total does Finance expect for that date, and which ledger or export confirms it?"
+            text = existing or suggestions.get(field) or CONTEXT_QUESTIONS.get((topic, field)) or QUESTIONS[field]
             questions.append({"field": field, "text": text})
             if not existing:
                 asked[field] = text
@@ -166,16 +196,64 @@ class Workflow:
         case["status"] = "Needs details"
         return bool(questions)
 
+    @staticmethod
+    def scenario_for(case):
+        return case["scenario"] if case["scenario"] and case["scenario"] in NEEDS else match_scenario(case["title"])
+
+    def topic(self, case):
+        if case["classification"] and case["classification"]["kind"] in PRODUCT:
+            if "productivity" in case["title"].lower():
+                return "productivity"
+            return case["facts"].get("interface", {}).get("value")
+        return self.scenario_for(case)
+
+    @staticmethod
+    def implicit_answer(case, content, claims):
+        """Treat a plain reply as the answer to the open question, so it is not asked again."""
+        if set(claims) - {"interface", "metric"} or not case["questions"] or content.endswith("?"):
+            return
+        field = case["questions"][0]["field"]
+        if re.fullmatch(r"(?:i (?:do not|don'?t) know|not sure|no idea)\W*", content, re.I):
+            claims[field] = "Unknown (requester could not say)"
+        elif len(content.split()) >= 3 or (field == "expected" and any(char.isdigit() for char in content)):
+            claims[field] = content[:350].rstrip(".")
+
+    def history_context(self, case, visible):
+        """Lessons reviewed by a lead apply to everyone. Past requests appear only when the actor may see them."""
+        reviewed = [entry for item in self.store.list() for entry in item["feedback"] if entry["status"] == "reviewed"]
+        for item in visible:
+            if item["id"] != case["id"] and item["status"] == "Closed" and similarity(item["title"], case["title"]) >= 0.35:
+                note = item["validation"][-1]["text"] if item["validation"] else "Closed."
+                reviewed.append({"id": item["id"], "title": item["title"], "version": "1", "status": "resolved",
+                                 "summary": f"Previously resolved request. Verified outcome: {note}"})
+        return reviewed
+
     def process(self, case, actor, content, events):
         message = self.message(case, content, actor)
         events.append((actor["id"], "message.received", {"message": message}))
         previous = self.list(actor)
-        reviewed = [entry for item in previous for entry in item["feedback"] if entry["status"] == "reviewed"]
+        reviewed = self.history_context(case, previous)
         proposal, telemetry, sources = analyze(case, content, actor, reviewed, self.provider)
         case["telemetry"].append(telemetry)
-        events.append(("relay", "planner.completed", telemetry))
+        events.append(("closeloop", "planner.completed", telemetry))
         case["references"] = list({item["id"]: item for item in case["references"] + sources}.values())
-        self.record_claims(case, proposal["claims"], actor, message, events)
+        lesson = next((entry for entry in reversed(reviewed) if entry.get("correction")
+                       and similarity(entry["title"], case["title"]) >= 0.6), None)
+        if case["version"] == 0 and lesson and proposal["tool"] != "policy":
+            proposal.update(kind=lesson["correction"], reason=f"Learned from a reviewed correction ({lesson['id']}): {lesson['summary']}")
+            case["corrected"] = lesson["correction"]
+        elif case["corrected"] and case["classification"]:
+            proposal.update(kind=case["corrected"], reason=case["classification"]["reason"])
+        if case["version"] == 0:
+            found = [{"id": f"model-{i}", "text": text} for i, text in enumerate(proposal["challenges"])]
+            case["challenges"] = found or challenge(content, proposal["kind"])
+            if case["challenges"]:
+                events.append(("closeloop", "assumptions.challenged", {"items": [c["text"] for c in case["challenges"]]}))
+                self.bot(case, "Before going further, I want to test what this assumes.\n"
+                         + "\n".join("• " + item["text"] for item in case["challenges"]))
+        else:
+            self.implicit_answer(case, content, proposal["claims"])
+        self.record_claims(case, proposal["claims"], actor, message, events, proposal["inferred"])
         if case["version"] == 0 and not case["scenario"]:
             match = duplicate(case["title"], [c for c in previous if c["duplicate"] is None and c["status"] != "Closed"])
             if match:
@@ -183,7 +261,7 @@ class Workflow:
                 self.classification(case, "Duplicate", "A near-identical active request already owns this investigation.", events)
                 case["status"] = "Linked duplicate"
                 self.bot(case, f"This request is linked to {match['id']}. Follow that request for its decision and progress.")
-                events.append(("relay", "duplicate.linked", match))
+                events.append(("closeloop", "duplicate.linked", match))
                 return
         if proposal["tool"] == "policy" and not case["classification"]:
             self.classification(case, "Bug", "The reported failure initially suggests a regression. Policy evidence is pending.", events)
@@ -198,7 +276,7 @@ class Workflow:
             return
         current_kind = case["classification"]["kind"]
         if frozen and not (current_kind in PRODUCT and case["status"] in {"In delivery", "Awaiting validation"}
-                           and case["prds"][-1]["agreed"] != {field: item["value"] for field, item in case["facts"].items()}):
+                           and case["prds"][-1]["agreed"] != self.agreed(case)):
             return
         kind = current_kind
         if proposal["tool"] == "policy":
@@ -206,8 +284,11 @@ class Workflow:
         elif kind in PRODUCT:
             self.product(case, proposal["questions"], events)
         elif kind == "Bug":
-            self.bug(case, proposal["tool"], proposal["questions"], events)
+            self.bug(case, proposal["questions"], events)
         elif kind == "Operational issue":
+            # A label that rests on the model alone is checked with the requester before anyone is pulled in.
+            if proposal["source"] == "model" and self.questions(case, ["actual", "expected"], proposal["questions"]):
+                return
             self.escalate(case, "An operations owner needs to verify the setting or policy. No matching sandbox integration is available.", events)
         else:
             self.questions(case, ["problem", "actual", "expected"], proposal["questions"])
@@ -217,66 +298,74 @@ class Workflow:
         case["references"] = list({item["id"]: item for item in [*case["references"], POLICY]}.values())
         if case.get("policy") != evidence:
             case["policy"] = evidence
-            events.append(("relay", "tool.policy_verified", evidence))
+            events.append(("closeloop", "tool.policy_verified", evidence))
         case["questions"] = []
         case["status"] = "Awaiting validation"
         before, at = (row["time"] for row in evidence["probe"])
         self.bot(case, f"{POLICY['id']} v{POLICY['version']} sets a {at} local cutoff. The sandbox allows calls at {before} and blocks them at {at}. The policy owner can review a requested exception. Please confirm whether this explains the behavior you observed.")
 
-    def bug(self, case, tool, questions, events):
-        fields = ["period", "expected"] if tool == "collections" else ["metric", "actual", "expected", "scope"]
-        if self.questions(case, fields, questions):
+    def bug(self, case, questions, events):
+        scenario = self.scenario_for(case)
+        if self.questions(case, NEEDS[scenario], questions):
             return
-        if tool != "collections":
+        if scenario is None:
             self.escalate(case, "No authorized integration matches this workflow. Use the reported behavior and scope to reproduce it with an engineer.", events)
             return
-        fixture = "refund" if case["scenario"] == "refund" or re.search(r"refund", case["title"], re.I) else "collection"
-        expected = case["facts"]["expected"]["value"]
-        amount = 550 if fixture == "refund" else 700
-        if ("2026-06-15" not in case["facts"]["period"]["value"] or
-                not re.search(rf"(?<![\d,]){amount}(?![\d,])", expected)):
-            self.escalate(case, f"The reported date or total falls outside the matching sandbox case (2026-06-15, {amount}). Preserve the requester’s values and reproduce against the correct ledger.", events)
+        facts = {field: item["value"] for field, item in case["facts"].items()}
+        amount = {"collection": 700, "refund": 550}.get(scenario)
+        if ("2026-06-15" not in facts["period"]
+                or (amount and not re.search(rf"(?<![\d,]){amount}(?![\d,])", facts["expected"]))):
+            wanted = f", expected total {amount}" if amount else ""
+            self.escalate(case, f"The report falls outside what the sample service can reproduce (date 2026-06-15{wanted}). The reported values are kept so an engineer can reproduce against the right data.", events)
             return
         if case["investigations"]:
             case["status"] = "Fix ready for review" if case["review"] else "Escalated"
             return
+        report = " ".join([case["title"], *(f"{FIELDS[key]}: {value}." for key, value in facts.items())])
         try:
-            result = self.sandbox_runner(fixture)
-        except (OSError, ValueError, RuntimeError) as error:
+            result = self.sandbox_runner(scenario, report, self.provider)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             self.escalate(case, f"The sandbox investigation could not finish ({type(error).__name__}). Retry after checking the runner.", events)
             return
         case["investigations"].append(result)
-        for item in result["evidence"]:
-            events.append(("relay", "tool.read", {"tool": item["tool"], "summary": item["summary"]}))
-        for attempt in result["attempts"]:
-            events.append(("relay", "candidate.tested", {"sha256": attempt["sha256"], "checks": attempt["checks"],
-                                                         "error": attempt.get("error")}))
-        last = result["attempts"][-1]
-        if last["checks"] and all(check["passed"] for check in last["checks"]):
+        for step in result["trace"]:
+            events.append(("closeloop", "tool." + step["tool"], {"summary": step["summary"], "why": step["thought"]}))
+        attempts = result["attempts"]
+        last = attempts[-1] if attempts else None
+        if last and last["checks"] and all(check["passed"] for check in last["checks"]):
             try:
                 refs = draft_review(self.store.path.parent / "reviews", case["id"], last)
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 self.escalate(case, f"The candidate passed tests, but the local Git review could not be created ({type(error).__name__}). The tested diff and digest are in Evidence.", events)
                 return
             case["review"] = {"status": "Draft", "sha256": last["sha256"], "diff": last["diff"],
-                              "title": "Use settlement date for daily collection totals", "checks": last["checks"], **refs}
+                              "title": last["hypothesis"], "checks": last["checks"], **refs}
             case["status"] = "Fix ready for review"
-            events.append(("relay", "review.drafted", {"sha256": last["sha256"], **refs}))
-            self.bot(case, "The sandbox reproduced the discrepancy. The query used the creation date. I tested a settlement-date patch and opened a local change review with the diff and passing checks.")
+            events.append(("closeloop", "review.drafted", {"sha256": last["sha256"], **refs}))
+            failed = sum(not check["passed"] for check in result["baseline"])
+            self.bot(case, f"I reproduced the problem: {failed} of {len(result['baseline'])} checks fail on the current code. "
+                     f"After {len(attempts)} attempt(s), \"{last['hypothesis']}\" passes all of them. "
+                     "A local pull request is ready for an engineer. Nothing has been deployed.")
+            return
+        failed = next((check for check in last["checks"] if not check["passed"]), None) if last else None
+        if failed:
+            reason = (f"I tried {len(attempts)} change(s) and none passed. The last still returns {failed['actual']} against "
+                      f"{failed['expected']} on \"{failed['name']}\", so my assumption about the cause is incomplete.")
+            if scenario == "refund":
+                reason += " Inspect payment-state handling for partial refunds with Finance."
         else:
-            baseline = result["evidence"][1]["data"]["response"]["amount"]
-            failed = next((check for check in last["checks"] if not check["passed"]), None)
-            if failed:
-                reason = (f"The sandbox returned {baseline}. The revised date hypothesis still returns {failed['actual']} "
-                          f"against {failed['expected']} on {failed['name']}. Inspect payment-state handling for partial refunds with Finance.")
-            else:
-                reason = "The sandbox runner could not verify either candidate. Inspect the runner errors before retrying."
-            self.escalate(case, reason, events)
+            reason = "No candidate could be verified. Read the attempt errors in Evidence before retrying."
+        self.escalate(case, reason, events)
+
+    @staticmethod
+    def agreed(case):
+        """Facts that a PRD records. The detected metric label is context, not a requirement."""
+        return {field: item["value"] for field, item in case["facts"].items() if field != "metric"}
 
     def product(self, case, questions, events):
         if self.questions(case, ["problem", "audience", "outcome"], questions):
             return
-        values = {field: item["value"] for field, item in case["facts"].items()}
+        values = self.agreed(case)
         current = case["prds"][-1] if case["prds"] else None
         if current and current["agreed"] == values and case["approval"]:
             case["status"] = "In delivery"
@@ -294,8 +383,11 @@ class Workflow:
                                     if item["id"] in {"PROD-21", "PRD-06"}],
                    "edges": ["Empty or incomplete input", "A user without access", "An unavailable dependency and manual recovery"],
                    "unknowns": [note for field, note in [("baseline", "Measure baseline before the pilot."),
+                                                        ("impact", "Business impact is not yet quantified."),
                                                         ("constraint", "Confirm data handling and rollout constraints.")]
                                 if field not in values],
+                   "impact": values.get("impact", "Not stated. No impact is assumed."),
+                   "out_of_scope": ["Changes without human review", "Users outside the stated audience"],
                    "acceptance": [f"A user in {values['audience']} can complete a representative task addressing the stated problem.",
                                   "An unauthorized user cannot use the capability, and normal work can continue when it is unavailable.",
                                   "Compare the measured pilot outcome with the recorded target and baseline."],
@@ -306,7 +398,7 @@ class Workflow:
                 prd["acceptance"].append(f"Verify the pilot meets this constraint ({values['constraint']}).")
             case["prds"].append(prd)
             case["approval"] = None
-            events.append(("relay", "prd.revised", {"version": prd["version"], "fields": sorted(values)}))
+            events.append(("closeloop", "prd.revised", {"version": prd["version"], "fields": sorted(values)}))
             self.bot(case, f"PRD v{prd['version']} is ready for review. It records the agreed outcomes, alternatives, acceptance criteria and open questions.")
         case["status"] = "Awaiting approval"
 
@@ -316,7 +408,7 @@ class Workflow:
         case["escalation"] = {"owner": "Engineering", "reason": reason, "time": timestamp()}
         if not any(ticket["kind"] == "investigation" and ticket["status"] != "Done" for ticket in case["tickets"]):
             self.ticket(case, "investigation", "Continue investigation", reason, "Engineering")
-        events.append(("relay", "case.escalated", case["escalation"]))
+        events.append(("closeloop", "case.escalated", case["escalation"]))
         self.bot(case, reason)
 
     @staticmethod
@@ -353,6 +445,20 @@ class Workflow:
                     self.product(case, [], events)
                 else:
                     self.escalate(case, "The conflict is resolved. Reproduce the issue with the agreed scope before changing the system.", events)
+        elif action == "correct":
+            self.require(role in {"lead", "engineer"}, "A lead or engineer must correct a classification.")
+            self.correct(case, actor, data, events)
+        elif action == "revise":
+            self.require(role == "lead", "A product lead must request PRD changes.")
+            if case["status"] != "Awaiting approval":
+                raise ConflictError("There is no PRD waiting for review.")
+            note = self.text(data.get("text"), 500)
+            case["facts"].pop("clarification", None)
+            case["asked"].pop("clarification", None)
+            case["status"] = "Needs details"
+            case["questions"] = [{"field": "clarification", "text": note}]
+            events.append((actor["id"], "prd.changes_requested", {"version": case["prds"][-1]["version"], "note": note}))
+            self.bot(case, f"The lead asked for changes before approval: {note}")
         elif action == "approve":
             self.require(role == "lead", "A product lead must approve the PRD.")
             if case["status"] != "Awaiting approval" or case["prds"][-1]["version"] != data.get("prd"):
@@ -423,6 +529,33 @@ class Workflow:
             raise NotFound("Unknown action.")
         return self.commit(case, events)
 
+    def correct(self, case, actor, data, events):
+        """A human overrules the AI. The case is rerouted and the lesson is kept for similar requests."""
+        kind = data.get("kind")
+        if kind not in KINDS - {"Duplicate"} or case["status"] in {"Closed", "Linked duplicate"}:
+            raise ValueError("Choose a valid classification for an open request.")
+        if any(not conflict["resolution"] for conflict in case["conflicts"]):
+            raise ValueError("Resolve the open stakeholder conflict before changing the classification.")
+        note = self.text(data.get("text"), 500)
+        previous = case["classification"]["kind"]
+        self.classification(case, kind, f"Corrected by {actor['name']}: {note}", events, actor["id"])
+        case["corrected"] = kind
+        entry = {"id": "FB-" + uuid.uuid4().hex[:8], "title": case["title"], "summary": note, "version": "1",
+                 "status": "reviewed" if actor["role"] == "lead" else "pending", "correction": kind, "was": previous}
+        case["feedback"].append(entry)
+        events.append((actor["id"], "decision.corrected", entry))
+        for ticket in case["tickets"]:
+            if ticket["status"] != "Done":
+                ticket["status"] = "Superseded"
+        case["approval"], case["questions"], case["escalation"] = None, [], None
+        self.bot(case, f"Understood. I had this as {previous}; it is now {kind}. Earlier work stays in the history.")
+        if kind in PRODUCT:
+            self.product(case, [], events)
+        elif kind == "Bug":
+            self.bug(case, [], events)
+        else:
+            self.escalate(case, "An operations owner needs to verify the setting or policy. No code change is proposed.", events)
+
     def tick(self, now=None):
         now = time.time() if now is None else now
         for case in self.store.list():
@@ -439,6 +572,6 @@ class Workflow:
             case["followups"].append(reminder)
             self.bot(case, f"Follow-up for {reminder['to']}. {note}")
             try:
-                self.commit(case, [("relay", "followup.sent", reminder)])
+                self.commit(case, [("closeloop", "followup.sent", reminder)])
             except ConflictError:
                 continue

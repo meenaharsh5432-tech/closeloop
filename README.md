@@ -1,58 +1,84 @@
-# Relay
+# Closeloop: an AI product and engineering agent
 
-Relay takes operational reports and product requests from intake through investigation, review, delivery and requester validation. The interactive demo ships with five fictional cases, a working SQLite collections service, and an offline planner. A compatible model can replace the offline planner’s classification, extraction and question suggestions.
+A business user describes a problem in plain words. Closeloop asks what is missing, challenges assumptions,
+classifies the request, investigates bugs with real tools, drafts and versions requirements, follows up, and
+closes only when the requester confirms the outcome.
 
-## Run locally
+- Runs with **no API key** and no installed packages. An optional **free** model adds AI mode.
+- Every change is gated: tests decide whether a fix works, people decide whether it ships.
 
-Requires Python 3.12+ and Git 2.28+ on `PATH`. The application uses the Python standard library. Run from the repository root.
+[Watch the walkthrough](docs/closeloop-demo.mp4) (about 5 minutes, real time, captions, no voice).
+
+## Run
+
+Needs Python 3.12+ and Git 2.28+.
 
 ```sh
 python app.py --demo
 ```
 
-Open [http://127.0.0.1:8080](http://127.0.0.1:8080). Choose **Alex · requester** to create a request. The **Demo scenarios** view launches the five cases. Use **Sign out** to change identities. The case link remains in the address bar, and the new account can access it if its role permits. Demo sessions and requests live in `data/relay.db`. Local pull-request repositories live next to it in `data/reviews/`. Start with a separate database using `--db data/rehearsal.db`.
+Open [http://127.0.0.1:8080](http://127.0.0.1:8080) and pick an identity.
 
-| Identity | Responsibility |
+| Identity | Can do |
 | --- | --- |
-| Alex Rao, requester | Opens reports, supplies context and verifies their outcomes |
-| Mira Chen, stakeholder | Adds requirements and supporting evidence |
-| Dev Patel, engineer | Reviews candidate changes, updates tasks and reports blockers |
-| Sam Torres, lead | Resolves requirement conflicts, approves PRDs and publishes reviewed feedback |
+| Alex Rao, requester | Report, answer questions, verify or reopen |
+| Mira Chen, stakeholder | Add requirements |
+| Dev Patel, engineer | Review patches, update tickets, correct the AI |
+| Sam Torres, lead | Approve PRDs, resolve conflicts, correct the AI, publish lessons |
 
-## Demonstrate the five cases
+Data is stored in `data/`. Use `--db data/other.db` for a clean run.
 
-1. **Dashboard discrepancy.** Start as Alex. Reply `Date: 2026-06-15; Expected: Finance ledger shows 700`. Open **Evidence** to inspect the 800 response, ledger rows, query and checks. Open **Delivery** for the draft pull request. Sign in as Dev, accept it with a review note, then sign in as Alex and confirm reconciliation to 700.
-2. **Agent productivity.** Reply `Problem: agents spend too long writing wrap-up notes; Users: collections agents; Baseline: median 90 seconds; Target: reduce median wrap-up time to 60 seconds; Constraint: agents must review suggestions before saving`. Review the PRD and alternatives. As Sam, approve it. As Dev, mark both tasks done. As Alex, reopen the request if the reported result misses the target.
-3. **After-hours call block.** Open **Evidence** for the current policy and 18:59/19:00 boundary probe. Expand **Classification history** for the change from Bug to Operational issue. Alex can confirm the explanation from the case page.
-4. **Conflicting requirements.** As Alex, reply `Problem: reconciliation is manual; Users: finance analysts; Target: cut report prep time to 10 minutes; Visibility: all agents`. Sign in as Mira and reply `Visibility: managers only`. Sign in as Sam. Under **Requirements**, choose one option, enter the rationale and review the new PRD. The original version remains visible after the decision.
-5. **Failed fix recovery.** As Alex, reply `Date: 2026-06-15; Expected: Finance net ledger shows 550`. Inspect both failed candidates in **Evidence** and the engineering handoff in **Delivery**. Each date change improves the result to 700, which still misses the refund-adjusted target. The case remains open for Engineering.
+## Turn on AI mode (optional, free)
 
-Demo text is editable. Free-form messages are accepted. In offline mode, explicit labels such as `Expected: …` give the parser a reliable way to capture exact values. A collection report outside the sample date and ledger total is handed off to Engineering.
+Copy `.env.example` to `.env`, choose one block and restart.
 
-## Configure a model
+| Provider | Cost and key | Note |
+| --- | --- | --- |
+| Ollama | Free, no key, runs locally | `ollama pull <model>` first. Larger models do far better. |
+| Google Gemini | Free tier, key from Google AI Studio | Free-tier prompts may be used to improve Google's products. |
+| Groq | Free tier, key from the Groq console | Fast; tight per-minute token limits. |
 
-Set `RELAY_MODEL_URL` to a trusted endpoint that accepts a Chat Completions-style JSON payload, `RELAY_MODEL` to its model ID, and `RELAY_MODEL_KEY` if the provider requires a bearer token. Restart Relay. One model call is attempted per intake message, with an 8-second socket timeout, an 850-token output limit and an offline fallback. Recent messages, recorded facts and relevant references are sent to that endpoint. Leave the URL unset to run locally without a model provider.
+Free limits and model names change; check the provider and set `CLOSELOOP_MODEL` if a default stops working. Send
+only fictional data to hosted providers. If a call fails, Closeloop falls back to offline mode and records it.
 
-## Container deployment
+## The demonstration scenarios
 
-Set `RELAY_PASSWORD_ALEX`, `RELAY_PASSWORD_MIRA`, `RELAY_PASSWORD_DEV`, and `RELAY_PASSWORD_SAM` in a local `.env` file. Each value must be unique and at least 12 characters. Real sign-in uses the usernames `alex`, `mira`, `dev`, and `sam`.
+Open **Demo scenarios**. Reply with the text shown.
 
-```sh
-docker build -t relay .
-docker run --rm --name relay --env-file .env \
-  -p 127.0.0.1:8080:8080 -v relay-data:/var/lib/relay relay
-```
+| Scenario | Reply | What to look at |
+| --- | --- | --- |
+| 1. Dashboard discrepancy | `Date: 2026-06-15; Expected: Finance ledger shows 700` | **Evidence**: trace and checks. **Delivery**: pull request. Accept as Dev, confirm as Alex. |
+| 2. Agent productivity | `Problem: agents spend too long writing wrap-up notes; Users: collections agents; Baseline: 90 seconds median; Target: reduce median wrap-up time to 60 seconds; Constraint: agents must review all suggestions before saving` | **Requirements**: PRD. Approve as Sam, finish tickets as Dev. |
+| 3. After-hours call block | none | **Classification history**: Bug becomes Operational issue after the policy check. |
+| 4. Conflicting requirements | As Alex `Problem: reconciliation is manual; Users: finance analysts; Target: cut report prep time to 10 minutes; Visibility: all agents`, then as Mira `Visibility: managers only` | Sam chooses under **Requirements**; PRD v1 stays. |
+| 5. Failed fix recovery | `Date: 2026-06-15; Expected: Finance net ledger shows 550` | Both fixes fail a check; the case escalates with evidence. |
+| Extra: WhatsApp | `Date: 2026-06-15; Actual: customers receive nothing` | First fix fails, the revised one passes. |
+| Extra: Slow dialer | `Date: 2026-06-15; Actual: the call queue takes four seconds to load` | 201 database queries become 1. |
 
-Check `/health` for SQLite connectivity. For access beyond the host, serve the application through an HTTPS reverse proxy and set `RELAY_SECURE_COOKIE=1`. The demo server binds to loopback and uses fictional identities. After deployment, type the demonstration example as a new request to exercise its applicable sandbox route. Tune `RELAY_REMINDER_SECONDS` for a shorter live rehearsal or `RELAY_LOG_LEVEL=DEBUG` for request timing.
+Sentences without labels work too. Exact labels make offline mode more reliable.
 
-## Evaluate and inspect
+## Test and evaluate
 
 ```sh
 python -m unittest discover -s tests -v
-git log --oneline
+python evals/run.py            # add --model to evaluate AI mode
 ```
 
+## Deploy
+
+Set unique `CLOSELOOP_PASSWORD_ALEX`, `_MIRA`, `_DEV`, `_SAM` (12+ characters) in `.env`, then:
+
+```sh
+docker build -t closeloop .
+docker run --rm --env-file .env -p 127.0.0.1:8080:8080 -v closeloop-data:/var/lib/closeloop closeloop
+```
+
+`/health` checks the database. Behind an HTTPS proxy set `CLOSELOOP_SECURE_COOKIE=1`. Inside a container, Ollama on
+the host needs `CLOSELOOP_MODEL_URL=http://host.docker.internal:11434/v1/chat/completions`.
+
+## Documentation
+
 - [Architecture and known limitations](docs/architecture.md)
-- [Engineering decision log](docs/decision-log.md)
-- [Evaluation method and results](docs/evaluation.md)
-- [Short demonstration video](docs/relay-demo.mp4)
+- [Decision log](docs/decision-log.md)
+- [Evaluation method](docs/evaluation.md) and [offline results](docs/eval-results-offline.md) and [local-model results](docs/eval-results-model.md)
+- [Sample applications](sandbox_apps/README.md)

@@ -1,0 +1,4 @@
+2026-06-15T11:20:00Z INFO  dialer request_id=demo-902 GET /api/queue?agent=agent-7
+2026-06-15T11:20:00Z DEBUG db SELECT id, name FROM customers WHERE agent = ?
+2026-06-15T11:20:00Z DEBUG db SELECT body FROM notes WHERE customer_id = ? (repeated 200 times)
+2026-06-15T11:20:04Z WARN  dialer request_id=demo-902 queue_load_ms=4180 budget_ms=500

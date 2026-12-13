@@ -1,0 +1,5 @@
+2026-06-15T10:00:01Z INFO  campaign id=rem-88 queued=5
+2026-06-15T10:00:02Z ERROR provider message=m-1 to=+9876543210 code=131026 reason="recipient is not a valid WhatsApp number"
+2026-06-15T10:00:02Z ERROR provider message=m-2 to=+09123456780 code=131026 reason="recipient is not a valid WhatsApp number"
+2026-06-15T10:00:03Z INFO  provider message=m-3 to=+919812345678 status=delivered
+2026-06-15T10:00:03Z WARN  campaign id=rem-88 delivered=1 failed=4

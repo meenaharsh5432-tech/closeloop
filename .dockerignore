@@ -6,3 +6,6 @@ __pycache__
 .pytest_cache
 docs
 tests
+INTERVIEW_GUIDE.md
+INTERVIEW_GUIDE.pdf
+evals

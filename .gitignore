@@ -7,3 +7,7 @@ data/
 *.db
 *.db-*
 demo-work/
+
+# Personal interview notes, not part of the submission
+INTERVIEW_GUIDE.md
+INTERVIEW_GUIDE.pdf

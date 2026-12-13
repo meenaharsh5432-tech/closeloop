@@ -1,0 +1,5 @@
+2026-06-15T09:40:55Z INFO  settlement payment=p-103 created_on=2026-06-14 settled_on=2026-06-15
+2026-06-15T18:02:11Z INFO  dashboard request_id=demo-451 GET /api/collections?date=2026-06-15 status=200 amount=800
+2026-06-15T18:02:12Z INFO  finance ledger_export date=2026-06-15 net_amount=700
+2026-06-15T18:02:12Z WARN  reconcile date=2026-06-15 dashboard_total differs from finance_export
+2026-06-16T00:14:03Z INFO  settlement payment=p-102 created_on=2026-06-15 settled_on=2026-06-16

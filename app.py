@@ -1,4 +1,4 @@
-"""Run the Relay workspace with Python's standard library."""
+"""Run the Closeloop workspace with Python's standard library."""
 
 import argparse
 import hmac
@@ -14,33 +14,48 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from relay.store import ConflictError, Store
-from relay.workflow import Forbidden, NotFound, SCENARIOS, Workflow
+from closeloop import llm, metrics
+from closeloop.store import ConflictError, Store
+from closeloop.tools import KNOWLEDGE
+from closeloop.workflow import Forbidden, NotFound, SCENARIOS, Workflow
 
 
-WEB = Path(__file__).resolve().parent / "web"
+ROOT = Path(__file__).resolve().parent
+WEB = ROOT / "web"
 ACCOUNTS = [
     ("alex", "Alex Rao", "requester"), ("mira", "Mira Chen", "stakeholder"),
     ("dev", "Dev Patel", "engineer"), ("sam", "Sam Torres", "lead"),
 ]
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
           "/styles.css": ("styles.css", "text/css")}
-LOG = logging.getLogger("relay")
+LOG = logging.getLogger("closeloop")
 
 
-class RelayServer(ThreadingHTTPServer):
+def load_env(path=ROOT / ".env"):
+    """Read KEY=VALUE lines from a local, git-ignored .env file. Real environment variables win."""
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            name, separator, value = line.strip().partition("=")
+            if separator and not name.startswith("#"):
+                os.environ.setdefault(name.strip(), value.strip().strip("'\""))
+
+
+class CloseloopServer(ThreadingHTTPServer):
     daemon_threads = True
+    # On Windows, address reuse lets a second process share a port that is already taken.
+    allow_reuse_address = os.name != "nt"
 
     def __init__(self, address, store, demo=False):
         self.store = store
         self.demo = demo
-        self.workflow = Workflow(store, reminder_seconds=int(os.getenv("RELAY_REMINDER_SECONDS", "86400")))
+        self.workflow = Workflow(store, reminder_seconds=int(os.getenv("CLOSELOOP_REMINDER_SECONDS", "86400")))
         self.users = {user: {"id": user, "name": name, "role": role} for user, name, role in ACCOUNTS}
-        self.passwords = {user: "relay-demo" if demo else os.getenv(f"RELAY_PASSWORD_{user.upper()}", "")
+        self.passwords = {user: "closeloop-demo" if demo else os.getenv(f"CLOSELOOP_PASSWORD_{user.upper()}", "")
                           for user in self.users}
         if not demo and (any(len(value) < 12 for value in self.passwords.values()) or len(set(self.passwords.values())) != len(self.users)):
-            raise ValueError("Configure a unique password of at least 12 characters for each of ALEX, MIRA, DEV and SAM.")
-        self.secure_cookie = os.getenv("RELAY_SECURE_COOKIE") == "1"
+            raise ValueError("Configure a unique password of at least 12 characters for each of ALEX, MIRA, DEV and SAM. "
+                             "To try the demo instead, run: python app.py --demo")
+        self.secure_cookie = os.getenv("CLOSELOOP_SECURE_COOKIE") == "1"
         self.ending = threading.Event()
         super().__init__(address, Handler)
 
@@ -53,7 +68,7 @@ class RelayServer(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "Relay"
+    server_version = "Closeloop"
 
     def log_message(self, message, *args):
         LOG.info(message, *args)
@@ -88,14 +103,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def token(self):
         try:
-            cookie = SimpleCookie(self.headers.get("Cookie", "")).get("relay_session")
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get("closeloop_session")
             return cookie.value if cookie else ""
         except CookieError:
             return ""
 
     def cookie(self, token, age):
         secure = "; Secure" if self.server.secure_cookie else ""
-        return {"Set-Cookie": f"relay_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}"}
+        return {"Set-Cookie": f"closeloop_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{secure}"}
 
     def detail(self, case):
         linked = self.server.store.get(case["duplicate"]["id"]) if case["duplicate"] else None
@@ -159,7 +174,9 @@ class Handler(BaseHTTPRequestHandler):
                 server.store.logout(token)
                 self.send_json(200, {"actor": server.users[user]}, self.cookie(server.store.login(user), 12 * 3600))
             else:
-                self.send_json(200, {"actor": actor, "demo": server.demo, "model": bool(os.getenv("RELAY_MODEL_URL")),
+                config = llm.settings()
+                self.send_json(200, {"actor": actor, "demo": server.demo,
+                                     "model": f"{config['provider']} · {config['model']}" if config else "",
                                      "users": list(server.users.values()) if server.demo else []})
             return
         if not actor:
@@ -173,6 +190,19 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/scenarios" and not write:
             self.send_json(200, {"scenarios": [{"id": key, "title": title, "description": note}
                                                 for key, (title, note) in SCENARIOS.items()] if server.demo else []})
+        elif path == "/api/metrics" and not write:
+            if actor["role"] == "requester":
+                raise Forbidden("Insights are available to the delivery team.")
+            cases = server.store.list()
+            self.send_json(200, metrics.summarize(cases, {case["id"]: server.store.history(case["id"]) for case in cases}))
+        elif path == "/api/knowledge" and not write:
+            lessons = [entry for case in server.store.list() for entry in case["feedback"] if entry["status"] == "reviewed"]
+            self.send_json(200, {"items": KNOWLEDGE + lessons})
+        elif path == "/api/tick" and write:
+            if not server.demo:
+                raise Forbidden("Manual reminder runs are only for demonstrations.")
+            workflow.tick(time.time() + workflow.reminder_seconds + 1)
+            self.send_json(200, {"ok": True})
         elif path == "/api/cases":
             if write:
                 data = self.payload()
@@ -195,19 +225,20 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    load_env()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--db", default=os.getenv("RELAY_DB", "data/relay.db"))
+    parser.add_argument("--db", default=os.getenv("CLOSELOOP_DB", "data/closeloop.db"))
     parser.add_argument("--demo", action="store_true", help="Enable loopback-only fictional scenarios and demo identities")
     args = parser.parse_args()
     if args.demo and args.host != "127.0.0.1":
         parser.error("Demo credentials are restricted to 127.0.0.1.")
-    logging.basicConfig(level=os.getenv("RELAY_LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
-    server = RelayServer((args.host, args.port), Store(args.db), args.demo)
+    logging.basicConfig(level=os.getenv("CLOSELOOP_LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
+    server = CloseloopServer((args.host, args.port), Store(args.db), args.demo)
     thread = threading.Thread(target=server.reminders, daemon=True)
     thread.start()
-    print(f"Relay is listening at http://{args.host}:{server.server_port}", flush=True)
+    print(f"Closeloop is listening at http://{args.host}:{server.server_port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
